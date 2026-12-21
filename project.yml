@@ -23,8 +23,8 @@ targets:
       properties:
         CFBundleName: SwitchProxy
         CFBundleDisplayName: Switch Proxy
-        CFBundleShortVersionString: "1.4.0"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "1.4.1"
+        CFBundleVersion: "8"
         LSMinimumSystemVersion: "13.0"
         LSUIElement: true
         NSHumanReadableCopyright: ""
