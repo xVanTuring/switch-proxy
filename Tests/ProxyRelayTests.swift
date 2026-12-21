@@ -139,6 +139,41 @@ final class ProxyRelayTests: XCTestCase {
         XCTAssertFalse(forwarded.lowercased().contains("proxy-connection"))
     }
 
+    // MARK: Switching upstream
+
+    /// After a switch the relay drops open tunnels (so clients reconnect through
+    /// the new route) and keeps accepting new connections.
+    func testCloseAllSessionsDropsOpenTunnelsAndKeepsListening() throws {
+        let relayPort = try startRelay(upstream: nil)
+        let target = try startEchoServer()
+
+        let client = TestClient(port: relayPort)
+        client.send("CONNECT 127.0.0.1:\(target) HTTP/1.1\r\nHost: 127.0.0.1:\(target)\r\n\r\n")
+        XCTAssertTrue(client.readHeader(timeout: 5).hasPrefix("HTTP/1.1 200"))
+        client.send("ping")
+        XCTAssertEqual(String(decoding: client.read(timeout: 5) { $0.count >= 4 }, as: UTF8.self), "ping")
+
+        relay?.closeAllSessions()
+        XCTAssertTrue(client.waitUntilClosed(timeout: 5), "open tunnel should be closed")
+
+        let again = TestClient(port: relayPort)
+        again.send("CONNECT 127.0.0.1:\(target) HTTP/1.1\r\nHost: 127.0.0.1:\(target)\r\n\r\n")
+        XCTAssertTrue(again.readHeader(timeout: 5).hasPrefix("HTTP/1.1 200"), "relay still accepts")
+    }
+
+    // MARK: Outbound connection settings
+
+    /// The relay is the system proxy, so its own outbound connections must ignore
+    /// the system proxy; otherwise direct mode loops back into the relay. (The
+    /// end-to-end tests can't catch this: they only dial 127.0.0.1, which the
+    /// system proxy bypasses.)
+    func testOutboundConnectionsIgnoreSystemProxy() {
+        let params = ProxyRelay.outboundParameters()
+        XCTAssertTrue(params.preferNoProxies)
+        let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options
+        XCTAssertEqual(tcp?.connectionTimeout, ProxyRelay.tcpConnectTimeout)
+    }
+
     // MARK: Helpers
 
     private func config(_ kind: ProxyKind, _ port: UInt16) -> ProxyConfig {
@@ -241,6 +276,17 @@ private final class TestClient {
         let out = buffer
         buffer.removeAll()
         return out
+    }
+
+    /// Wait until the peer closes the connection; true if it did within `timeout`.
+    func waitUntilClosed(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        cond.lock()
+        defer { cond.unlock() }
+        while !closed {
+            if !cond.wait(until: deadline) { break }
+        }
+        return closed
     }
 
     /// Read up to and including the first blank line (an HTTP response / request head).

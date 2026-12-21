@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Relay forwards to whatever config is active right now.
         relay.activeConfigProvider = { [weak self] in self?.store.activeUpstream }
         relay.bypassProvider = { [weak self] in self?.store.activeBypass ?? ProxyBypass([]) }
+        // Make a switch take effect at once: drop connections still on the old route.
+        store.onUpstreamChange = { [weak self] in self?.relay.closeAllSessions() }
         do {
             try relay.start(port: UInt16(store.listenPort))
         } catch {

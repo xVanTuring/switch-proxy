@@ -62,6 +62,13 @@ final class ProxyRelay {
         listener?.cancel()
         listener = nil
         running = false
+        closeAllSessions()
+    }
+
+    /// Drop every open connection (keeps listening). Called when the upstream
+    /// changes: tunnels opened earlier would otherwise keep using the old route for
+    /// as long as the client reuses them; clients reconnect through the new one.
+    func closeAllSessions() {
         lock.lock()
         let all = sessions
         sessions.removeAll()
@@ -73,10 +80,30 @@ final class ProxyRelay {
         try? start(port: port)
     }
 
+    /// TCP handshake timeout for each outbound connection (seconds).
+    static let tcpConnectTimeout = 10
+
+    /// Parameters for every outbound connection (to a target or an upstream proxy).
+    /// `preferNoProxies` is essential: NWConnection follows the system proxy by
+    /// default, and the system proxy points at this relay, so without it a direct
+    /// connection loops back into the relay instead of reaching the target.
+    static func outboundParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = tcpConnectTimeout
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.preferNoProxies = true
+        return params
+    }
+
     private func accept(_ conn: NWConnection) {
+        // Read the upstream and register the session under one lock, so a
+        // closeAllSessions() that follows an upstream change always sees a session
+        // created with the old upstream.
+        lock.lock()
         let session = RelaySession(client: conn, upstream: activeConfigProvider(),
                                    bypass: bypassProvider(), dialTimeout: dialTimeout)
-        lock.lock(); sessions.insert(session); lock.unlock()
+        sessions.insert(session)
+        lock.unlock()
         session.onFinished = { [weak self, weak session] in
             guard let self = self, let session = session else { return }
             self.lock.lock(); self.sessions.remove(session); self.lock.unlock()
@@ -101,9 +128,6 @@ private final class RelaySession: Hashable {
 
     var onFinished: (() -> Void)?
 
-    /// TCP handshake timeout for each outbound connection (seconds).
-    private static let tcpConnectTimeout = 10
-
     init(client: NWConnection, upstream: ProxyConfig?, bypass: ProxyBypass, dialTimeout: TimeInterval) {
         self.client = client
         self.upstream = upstream
@@ -127,8 +151,11 @@ private final class RelaySession: Hashable {
     }
 
     func close() {
-        queue.async { [weak self] in
-            guard let self = self, !self.finished else { return }
+        // Capture self strongly: the relay may already have dropped its reference
+        // (closeAllSessions/stop remove sessions before closing them), and a weak
+        // capture would let the session die before its connections are cancelled.
+        queue.async { [self] in
+            guard !self.finished else { return }
             self.finished = true
             self.client.stateUpdateHandler = nil
             self.server?.stateUpdateHandler = nil
@@ -371,9 +398,7 @@ private final class RelaySession: Hashable {
 
     private func makeConnection(_ host: String, _ port: Int) -> NWConnection {
         let p = NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? 80
-        let tcp = NWProtocolTCP.Options()
-        tcp.connectionTimeout = Self.tcpConnectTimeout
-        return NWConnection(host: NWEndpoint.Host(host), port: p, using: NWParameters(tls: nil, tcp: tcp))
+        return NWConnection(host: NWEndpoint.Host(host), port: p, using: ProxyRelay.outboundParameters())
     }
 
     /// Wrap a dial completion so it fires exactly once, and with `false` if nothing

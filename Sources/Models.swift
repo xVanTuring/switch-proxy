@@ -23,7 +23,7 @@ struct ProxyConfig: Codable, Identifiable, Equatable {
 
 /// Loads/saves configs and the current selection. Thread-safe snapshot for the relay.
 final class ConfigStore {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let storageKey = "switchproxy.state.v1"
 
     private(set) var configs: [ProxyConfig] = []
@@ -40,7 +40,14 @@ final class ConfigStore {
     private var snapshot: ProxyConfig?
     private var bypassSnapshot = ProxyBypass(ProxyBypass.defaults)
 
-    init() {
+    /// Called on the mutating (main) thread when the upstream used for new
+    /// connections changes: switching config / direct, auto-switch, or editing or
+    /// deleting the active config. Not called for changes that keep the same route
+    /// (e.g. binding a network to the active config).
+    var onUpstreamChange: (() -> Void)?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         load()
         refreshSnapshot()
     }
@@ -140,8 +147,25 @@ final class ConfigStore {
 
     private func refreshSnapshot() {
         lock.lock()
+        let old = snapshot
         snapshot = activeConfig
+        let new = snapshot
         bypassSnapshot = ProxyBypass(bypassList)
         lock.unlock()
+        if !Self.sameRoute(old, new) { onUpstreamChange?() }
+    }
+
+    /// Whether two upstreams send traffic the same way (nil == direct). Ignores
+    /// fields that don't affect routing, such as the name and bound networks.
+    static func sameRoute(_ a: ProxyConfig?, _ b: ProxyConfig?) -> Bool {
+        switch (a, b) {
+        case (nil, nil):
+            return true
+        case let (x?, y?):
+            return x.kind == y.kind && x.host == y.host && x.port == y.port
+                && x.username == y.username && x.password == y.password
+        default:
+            return false
+        }
     }
 }
