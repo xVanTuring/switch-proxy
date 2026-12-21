@@ -20,6 +20,10 @@ final class ProxyRelay {
     var activeConfigProvider: () -> ProxyConfig? = { nil }
     /// Supplies the ignore list for new connections (matching targets go direct).
     var bypassProvider: () -> ProxyBypass = { ProxyBypass([]) }
+    /// Upper bound (seconds) for setting up a session's outbound side: DNS, TCP
+    /// handshake and any upstream proxy handshake. When it runs out the client gets
+    /// a failure reply (HTTP 502 / SOCKS general failure) instead of hanging.
+    var dialTimeout: TimeInterval = 20
     /// Called on the main queue with the actually bound port once listening
     /// (useful with port 0), or nil when the listener fails / is cancelled.
     var onReady: ((UInt16?) -> Void)?
@@ -70,7 +74,8 @@ final class ProxyRelay {
     }
 
     private func accept(_ conn: NWConnection) {
-        let session = RelaySession(client: conn, upstream: activeConfigProvider(), bypass: bypassProvider())
+        let session = RelaySession(client: conn, upstream: activeConfigProvider(),
+                                   bypass: bypassProvider(), dialTimeout: dialTimeout)
         lock.lock(); sessions.insert(session); lock.unlock()
         session.onFinished = { [weak self, weak session] in
             guard let self = self, let session = session else { return }
@@ -86,6 +91,7 @@ private final class RelaySession: Hashable {
     private let client: NWConnection
     private let upstream: ProxyConfig?
     private let bypass: ProxyBypass
+    private let dialTimeout: TimeInterval
     private let queue: DispatchQueue
     private var server: NWConnection?
     private var finished = false
@@ -95,10 +101,14 @@ private final class RelaySession: Hashable {
 
     var onFinished: (() -> Void)?
 
-    init(client: NWConnection, upstream: ProxyConfig?, bypass: ProxyBypass) {
+    /// TCP handshake timeout for each outbound connection (seconds).
+    private static let tcpConnectTimeout = 10
+
+    init(client: NWConnection, upstream: ProxyConfig?, bypass: ProxyBypass, dialTimeout: TimeInterval) {
         self.client = client
         self.upstream = upstream
         self.bypass = bypass
+        self.dialTimeout = dialTimeout
         self.queue = DispatchQueue(label: "switchproxy.relay.session")
     }
 
@@ -268,6 +278,13 @@ private final class RelaySession: Hashable {
         }
     }
 
+    /// Tell an HTTP-proxy client the outbound connection failed, so the browser shows
+    /// an error and frees the connection right away instead of waiting.
+    private func sendBadGatewayAndClose() {
+        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        client.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] _ in self?.close() })
+    }
+
     private func sendSocksFailureAndClose() {
         let reply = Data([0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) // REP=1 general failure
         client.send(content: reply, completion: .contentProcessed { [weak self] _ in self?.close() })
@@ -303,7 +320,8 @@ private final class RelaySession: Hashable {
             var out = injectAuth(headStr: headStr, original: header, upstream: up)
             out.append(leftover)
             openServer(host: up.host, port: up.port) { [weak self] ok in
-                guard let self = self, ok, let server = self.server else { self?.close(); return }
+                guard let self = self else { return }
+                guard ok, let server = self.server else { self.sendBadGatewayAndClose(); return }
                 server.send(content: out, completion: .contentProcessed { err in
                     if err != nil { self.close(); return }
                     self.beginTunnel()
@@ -316,7 +334,8 @@ private final class RelaySession: Hashable {
         if method == "CONNECT" {
             let (host, p) = parseHostPort(target, defaultPort: 443)
             dial(host: host, port: p) { [weak self] ok in
-                guard let self = self, ok else { self?.close(); return }
+                guard let self = self else { return }
+                guard ok else { self.sendBadGatewayAndClose(); return }
                 self.startConnectTunnel(leftover: leftover)
             }
         } else {
@@ -334,7 +353,8 @@ private final class RelaySession: Hashable {
         var out = Data(rewriteHead(headStr: headStr, method: method, origin: origin).utf8)
         out.append(leftover)
         dial(host: host, port: port) { [weak self] ok in
-            guard let self = self, ok, let server = self.server else { self?.close(); return }
+            guard let self = self else { return }
+            guard ok, let server = self.server else { self.sendBadGatewayAndClose(); return }
             server.send(content: out, completion: .contentProcessed { err in
                 if err != nil { self.close(); return }
                 self.beginTunnel()
@@ -351,7 +371,22 @@ private final class RelaySession: Hashable {
 
     private func makeConnection(_ host: String, _ port: Int) -> NWConnection {
         let p = NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? 80
-        return NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = Self.tcpConnectTimeout
+        return NWConnection(host: NWEndpoint.Host(host), port: p, using: NWParameters(tls: nil, tcp: tcp))
+    }
+
+    /// Wrap a dial completion so it fires exactly once, and with `false` if nothing
+    /// has finished it within `dialTimeout`. Everything runs on the session queue.
+    private func onceWithTimeout(_ completion: @escaping (Bool) -> Void) -> (Bool) -> Void {
+        var done = false
+        let finish: (Bool) -> Void = { ok in
+            if done { return }
+            done = true
+            completion(ok)
+        }
+        queue.asyncAfter(deadline: .now() + dialTimeout) { finish(false) }
+        return finish
     }
 
     /// Establish a raw byte tunnel to (host, port) through the active upstream
@@ -359,13 +394,11 @@ private final class RelaySession: Hashable {
     /// the ignore list). Used by the SOCKS inbound path
     /// and the HTTP-inbound CONNECT path for SOCKS5/direct upstreams.
     private func dial(host: String, port: Int, completion: @escaping (Bool) -> Void) {
-        var done = false
-        func finish(_ ok: Bool) { if done { return }; done = true; completion(ok) }
-
         guard let up = upstream(for: host) else {
             openServer(host: host, port: port, completion: completion)
             return
         }
+        let finish = onceWithTimeout(completion)
 
         switch up.kind {
         case .socks5:
@@ -376,7 +409,9 @@ private final class RelaySession: Hashable {
                 case .ready:
                     Socks5.connect(over: conn, targetHost: host, targetPort: port,
                                    username: up.username, password: up.password) { ok in finish(ok) }
-                case .failed, .cancelled:
+                case .failed, .cancelled, .waiting:
+                    // .waiting == could not connect (refused, unreachable, DNS failure,
+                    // handshake timeout); NWConnection would retry forever, so fail now.
                     finish(false)
                 default: break
                 }
@@ -389,7 +424,9 @@ private final class RelaySession: Hashable {
                 switch state {
                 case .ready:
                     self?.httpConnect(over: conn, host: host, port: port, upstream: up) { ok in finish(ok) }
-                case .failed, .cancelled:
+                case .failed, .cancelled, .waiting:
+                    // .waiting == could not connect (refused, unreachable, DNS failure,
+                    // handshake timeout); NWConnection would retry forever, so fail now.
                     finish(false)
                 default: break
                 }
@@ -447,14 +484,14 @@ private final class RelaySession: Hashable {
 
     /// Direct TCP connection (no SOCKS handshake).
     private func openServer(host: String, port: Int, completion: @escaping (Bool) -> Void) {
-        var done = false
-        func finish(_ ok: Bool) { if done { return }; done = true; completion(ok) }
+        let finish = onceWithTimeout(completion)
         let conn = makeConnection(host, port)
         server = conn
         conn.stateUpdateHandler = { state in
             switch state {
             case .ready: finish(true)
-            case .failed, .cancelled: finish(false)
+            // .waiting == could not connect; see dial(host:port:completion:).
+            case .failed, .cancelled, .waiting: finish(false)
             default: break
             }
         }

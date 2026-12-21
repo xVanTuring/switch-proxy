@@ -15,6 +15,9 @@ targets:
     platform: macOS
     sources:
       - path: Sources
+    scheme:
+      testTargets:
+        - SwitchProxyTests
     info:
       path: Support/Info.plist
       properties:
@@ -47,3 +50,25 @@ targets:
           CODE_SIGN_STYLE: Automatic
           DEVELOPMENT_TEAM: T8F5T6HKG8
           ENABLE_HARDENED_RUNTIME: "YES"
+
+  # Unit tests for the relay. No host app: the relay sources are compiled straight
+  # into the test bundle, so running tests never launches SwitchProxy itself
+  # (which would touch the system proxy settings).
+  SwitchProxyTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+      - path: Sources/ProxyRelay.swift
+      - path: Sources/Socks5.swift
+      - path: Sources/Models.swift
+      - path: Sources/ProxyBypass.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: tech.xvanturing.SwitchProxyTests
+        GENERATE_INFOPLIST_FILE: "YES"
+        # Same fixed certificate as the app's Debug build (no ad-hoc signing).
+        CODE_SIGN_IDENTITY: "Developer ID Application: shenzhen zhiqishidai technology co ltd (T8F5T6HKG8)"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: T8F5T6HKG8
+        ENABLE_HARDENED_RUNTIME: "NO"
