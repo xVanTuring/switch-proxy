@@ -94,5 +94,5 @@ open SwitchProxy.xcodeproj
 
 - 普通 HTTP（非 HTTPS）经 SOCKS5/直连时会强制 `Connection: close`（每连接一个请求），HTTPS 不受影响。
 - 配置（含明文密码）保存在 `UserDefaults`；如需更高安全性可改用 Keychain。
-- App 未做 Developer ID 签名/公证，首次运行可能需在「系统设置 → 隐私与安全性」放行。
+- 正式发布版用 Developer ID 签名并经过公证；本地 Debug 构建也固定用同一张 Developer ID 证书签名（不用 ad-hoc），签名在多次构建之间保持不变。
 - 免密依赖一条 sudoers 规则；若未安装（首次或被手动删除），「设为系统代理」会回退到管理员弹窗（启动/退出同理会弹一次）。

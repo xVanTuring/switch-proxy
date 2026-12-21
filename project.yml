@@ -32,10 +32,13 @@ targets:
         PRODUCT_NAME: SwitchProxy
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       configs:
-        # Local development: ad-hoc signing, hardened runtime off.
+        # Local development: fixed Developer ID cert (same as release) instead of
+        # ad-hoc, so the signature stays stable across builds and macOS keeps
+        # per-app state (keychain access, TCC, login item, etc.). Hardened runtime off.
         Debug:
-          CODE_SIGN_IDENTITY: "-"
+          CODE_SIGN_IDENTITY: "Developer ID Application: shenzhen zhiqishidai technology co ltd (T8F5T6HKG8)"
           CODE_SIGN_STYLE: Manual
+          DEVELOPMENT_TEAM: T8F5T6HKG8
           CODE_SIGNING_ALLOWED: "YES"
           ENABLE_HARDENED_RUNTIME: "NO"
         # Distribution: Developer ID (automatic) + hardened runtime for notarization.
